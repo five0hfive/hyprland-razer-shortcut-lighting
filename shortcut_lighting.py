@@ -16,27 +16,43 @@ HERE = Path(__file__).resolve().parent
 
 def read_config(path):
     conf = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(conf, dict):
+        raise ValueError("layout must be a JSON object")
     rows, cols = conf["matrix_size"]
     if any(type(n) is not int or not 1 <= n <= 128 for n in (rows, cols)):
         raise ValueError("matrix_size must contain two positive integers (max. 128)")
     if not isinstance(conf["device"], str) or not conf["device"].strip():
         raise ValueError("device must be an OpenRazer device name")
     for mapping in ("keys", "keycodes"):
+        if not isinstance(conf[mapping], dict):
+            raise ValueError(f"{mapping} must be a JSON object")
         for key, (r, c) in conf[mapping].items():
             if type(r) is not int or type(c) is not int or not (0 <= r < rows and 0 <= c < cols):
                 raise ValueError(f"{mapping}.{key} is outside the configured matrix")
-    for rgb in conf["colors"].values():
-        if len(rgb) != 3 or any(type(n) is not int or not 0 <= n <= 255 for n in rgb):
+    palette = conf["colors"]
+    if not isinstance(palette, dict) or "default" not in palette:
+        raise ValueError("colors must be a JSON object with a default color")
+    for rgb in palette.values():
+        if not isinstance(rgb, list) or len(rgb) != 3 or any(type(n) is not int or not 0 <= n <= 255 for n in rgb):
             raise ValueError("colors must be RGB triples (0–255)")
-    conf["colors"]["default"]
+    for layer in ("super", "super_shift"):
+        overrides = conf.get(layer, {})
+        if not isinstance(overrides, dict) or any(
+                not isinstance(colour, str) or colour not in palette for colour in overrides.values()):
+            raise ValueError(f"{layer} must map keys to known colors")
     return conf
 
 
 def active_keys(conf, mask):
     binds = json.loads(subprocess.check_output(["hyprctl", "-j", "binds"], timeout=2))
+    if not isinstance(binds, list):
+        raise ValueError("hyprctl returned an unexpected keyboard bind list")
     keys, missing = {}, set()
     for bind in binds:
+        if not isinstance(bind, dict) or not isinstance(bind.get("key") or "", str):
+            continue
         key = (bind.get("key") or "").lower()
+        # The default submap is represented as an empty string in Hyprland.
         if (bind.get("modmask") != mask or bind.get("mouse") or bind.get("submap")
                 or key.startswith("mouse")):
             continue
@@ -66,22 +82,26 @@ def get_keyboard(conf):
 
 
 def render(conf, mask):
-    keys, _ = active_keys(conf, mask) if mask else ({}, set())
     adv = get_keyboard(conf)
-    if not keys:
-        adv.restore()
-        return
     try:
+        keys, _ = active_keys(conf, mask) if mask else ({}, set())
+        if not keys:
+            adv.restore()
+            return
         adv.matrix.reset()
         for pos, rgb in keys.items():
             adv.matrix[pos] = tuple(rgb)
         adv.draw()
     except Exception:
-        adv.restore()
+        try:
+            adv.restore()
+        except Exception:
+            pass
         raise
 
 
-def update_state(conf, action, mask=0, timestamp=None, generation=None, sequence=None):
+def update_state(conf, action, mask=0, timestamp=None, generation=None,
+                 sequence=None, epoch=None):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     instance = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
     if re.fullmatch(r"[a-zA-Z0-9._-]+", instance) is None:
@@ -96,32 +116,47 @@ def update_state(conf, action, mask=0, timestamp=None, generation=None, sequence
             state = {}
         if not isinstance(state, dict):
             state = {}
-        if action == "begin":
-            # Claim a new generation synchronously during Lua setup. Helpers
-            # from an older config can no longer change this device's overlay.
+        render_mask = mask
+        if action == "sequence-event":
+            previous = state.get("epoch", -1)
+            latest = state.get("sequence", 0)
+            if type(previous) is not int or type(latest) is not int:
+                previous, latest = -1, 0
+            if epoch < previous or (epoch == previous and sequence <= latest):
+                return
+            state = {"epoch": epoch, "sequence": sequence}
+        elif action == "begin":
+            # Compatibility when updating the Python script before Lua.
+            if "epoch" in state:
+                return
             generation = secrets.token_hex(16)
             state = {"generation": generation, "sequence": 0}
+            render_mask = None
         elif action == "ordered-event":
-            if generation != state.get("generation") or sequence <= state.get("sequence", 0):
+            latest = state.get("sequence", 0)
+            if ("epoch" in state or generation != state.get("generation")
+                    or (type(latest) is int and sequence <= latest)):
                 return
-            render(conf, mask)
             state["sequence"] = sequence
         elif action == "event":
-            # Support the old CLI until the new Lua hook takes ownership.
-            if "generation" in state:
+            if "epoch" in state or "generation" in state:
                 return
             last = state.get("timestamp")
-            if timestamp is not None and last is not None and (timestamp - last) % (2**32) > 2**31:
+            if timestamp is not None and type(last) is int and (timestamp - last) % (2**32) > 2**31:
                 return
-            render(conf, mask)
             state = {"timestamp": timestamp}
-        else:  # Manual reset does not relinquish an active Lua generation.
-            render(conf, 0)
-            if "generation" not in state:
+        else:  # Manual reset keeps the active event watermark.
+            render_mask = 0
+            if "epoch" not in state and "generation" not in state:
                 state = {"timestamp": None}
+        # A failed newer event must not let an older queued event reverse it.
+        # Commit the watermark first, keeping the lock through the hardware call.
         file.seek(0)
         json.dump(state, file)
         file.truncate()
+        file.flush()
+        if render_mask is not None:
+            render(conf, render_mask)
         return generation
 
 
@@ -129,15 +164,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "layout.json")
     sub = parser.add_subparsers(dest="action", required=True)
-    event = sub.add_parser("event", help="Called by Hyprland's Lua hook")
+    event = sub.add_parser("event", help=argparse.SUPPRESS)
     event.add_argument("mask", type=int, choices=MASKS)
     event.add_argument("timestamp", type=int)
     ordered = sub.add_parser("ordered-event", help=argparse.SUPPRESS)
     ordered.add_argument("mask", type=int, choices=MASKS)
     ordered.add_argument("generation")
     ordered.add_argument("sequence", type=int)
+    sequenced = sub.add_parser("sequence-event", help=argparse.SUPPRESS)
+    sequenced.add_argument("mask", type=int, choices=MASKS)
+    sequenced.add_argument("epoch", type=int)
+    sequenced.add_argument("sequence", type=int)
     sub.add_parser("begin", help=argparse.SUPPRESS)
-    sub.add_parser("check", help="Print mapped coordinates without changing lighting")
+    sub.add_parser("check", help="Check mapped and unmapped binds without changing lighting")
     sub.add_parser("reset", help="Restore the OpenRazer lighting effect")
     args = parser.parse_args()
     try:
@@ -148,8 +187,13 @@ def main():
                 print(f"{label}: {len(keys)} mapped LEDs")
                 if missing:
                     print("  unmapped:", ", ".join(sorted(missing)))
+        elif args.action == "sequence-event":
+            if args.epoch < 0 or args.sequence < 1:
+                raise ValueError("Unexpected event sequence")
+            update_state(conf, args.action, mask=args.mask,
+                         epoch=args.epoch, sequence=args.sequence)
         elif args.action == "begin":
-            print(update_state(conf, "begin"))
+            print(update_state(conf, "begin") or "")
         elif args.action == "ordered-event":
             update_state(conf, args.action, mask=args.mask,
                          generation=args.generation, sequence=args.sequence)

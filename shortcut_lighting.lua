@@ -7,29 +7,17 @@ local function quote(s)
 end
 local home = assert(os.getenv("HOME"), "HOME not set")
 local base = os.getenv("XDG_CONFIG_HOME")
-if not base or base == "" then base = home .. "/.config" end
+if not base or base:sub(1, 1) ~= "/" then base = home .. "/.config" end
 local script = quote(base .. "/hypr-razer-shortcuts/shortcut_lighting.py")
-local generation
 
-local function begin()
-    if generation then return end
-    local proc = io.popen("python3 " .. script .. " begin", "r")
-    if not proc then return end
-    local value = proc:read("*l")
-    local ok = proc:close()
-    if ok and value and #value == 32 and value:match("^%x+$") then generation = value end
-end
+-- The same compositor process owns each reload. Its CPU clock is monotonic
+-- across those reloads, and the helper stores state per compositor instance.
+-- Do not run a synchronous subprocess inside the compositor's input callback.
+local epoch = math.floor(os.clock() * 1000000 + 0.5)
 local function run(mask)
-    begin()
-    if not generation then return end
     sequence = sequence + 1
-    hl.dispatch(hl.dsp.exec_cmd(string.format("python3 %s ordered-event %d %s %d",
-        script, mask, generation, sequence)))
-end
--- Claim the generation at load if the compositor has set up its environment;
--- otherwise the startup or first key callback will retry.
-if os.getenv("HYPRLAND_INSTANCE_SIGNATURE") and os.getenv("XDG_RUNTIME_DIR") then
-    begin()
+    hl.dispatch(hl.dsp.exec_cmd(string.format("python3 %s sequence-event %d %d %d",
+        script, mask, epoch, sequence)))
 end
 
 local modifiers = { [133] = true, [134] = true, [50] = true, [62] = true }
