@@ -29,6 +29,15 @@ dofile(config .. "/hypr-razer-shortcuts/shortcut_lighting.lua")
 
 Hold Super or Super+Shift to check the overlay. The overlay shows only binds assigned to Super or Super+Shift. It does not show mouse binds or binds from submaps, and Ctrl or Alt does not change the displayed layer. If another app controls the same LEDs, the two may conflict.
 
+## Update
+
+Copy the two new scripts over the installed copies, then reload Hyprland. Keep your existing `layout.json` if you have customized it.
+
+```sh
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/hypr-razer-shortcuts"
+cp shortcut_lighting.py shortcut_lighting.lua "$dir/"
+```
+
 ## Customize
 
 Edit `layout.json` in the installed folder:

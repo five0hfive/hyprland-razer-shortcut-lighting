@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 
@@ -80,14 +81,12 @@ def render(conf, mask):
         raise
 
 
-def apply_event(conf, mask, timestamp):
+def update_state(conf, action, mask=0, timestamp=None, generation=None, sequence=None):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     instance = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
     if re.fullmatch(r"[a-zA-Z0-9._-]+", instance) is None:
         raise ValueError("Unexpected Hyprland instance signature")
     path = runtime / ("hypr-razer-shortcuts-" + instance + ".json")
-    # Ignore out-of-order subprocesses, including across 32-bit timestamp wrap.
-    # A reset restores the effect and starts a fresh sequence after a reload.
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+", encoding="ascii") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
@@ -95,13 +94,35 @@ def apply_event(conf, mask, timestamp):
             state = json.load(file)
         except (ValueError, TypeError):
             state = {}
-        last = state.get("timestamp")
-        if timestamp is not None and last is not None and (timestamp - last) % (2**32) > 2**31:
-            return
-        render(conf, mask)
+        if not isinstance(state, dict):
+            state = {}
+        if action == "begin":
+            # Claim a new generation synchronously during Lua setup. Helpers
+            # from an older config can no longer change this device's overlay.
+            generation = secrets.token_hex(16)
+            state = {"generation": generation, "sequence": 0}
+        elif action == "ordered-event":
+            if generation != state.get("generation") or sequence <= state.get("sequence", 0):
+                return
+            render(conf, mask)
+            state["sequence"] = sequence
+        elif action == "event":
+            # Support the old CLI until the new Lua hook takes ownership.
+            if "generation" in state:
+                return
+            last = state.get("timestamp")
+            if timestamp is not None and last is not None and (timestamp - last) % (2**32) > 2**31:
+                return
+            render(conf, mask)
+            state = {"timestamp": timestamp}
+        else:  # Manual reset does not relinquish an active Lua generation.
+            render(conf, 0)
+            if "generation" not in state:
+                state = {"timestamp": None}
         file.seek(0)
-        json.dump({"timestamp": timestamp}, file)
+        json.dump(state, file)
         file.truncate()
+        return generation
 
 
 def main():
@@ -111,6 +132,11 @@ def main():
     event = sub.add_parser("event", help="Called by Hyprland's Lua hook")
     event.add_argument("mask", type=int, choices=MASKS)
     event.add_argument("timestamp", type=int)
+    ordered = sub.add_parser("ordered-event", help=argparse.SUPPRESS)
+    ordered.add_argument("mask", type=int, choices=MASKS)
+    ordered.add_argument("generation")
+    ordered.add_argument("sequence", type=int)
+    sub.add_parser("begin", help=argparse.SUPPRESS)
     sub.add_parser("check", help="Print mapped coordinates without changing lighting")
     sub.add_parser("reset", help="Restore the OpenRazer lighting effect")
     args = parser.parse_args()
@@ -122,10 +148,15 @@ def main():
                 print(f"{label}: {len(keys)} mapped LEDs")
                 if missing:
                     print("  unmapped:", ", ".join(sorted(missing)))
-        elif args.action == "reset":
-            apply_event(conf, 0, None)
+        elif args.action == "begin":
+            print(update_state(conf, "begin"))
+        elif args.action == "ordered-event":
+            update_state(conf, args.action, mask=args.mask,
+                         generation=args.generation, sequence=args.sequence)
+        elif args.action == "event":
+            update_state(conf, args.action, mask=args.mask, timestamp=args.timestamp)
         else:
-            apply_event(conf, args.mask, args.timestamp)
+            update_state(conf, args.action)
     except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as err:
         parser.exit(1, f"Shortcut lighting: {err}\n")
 
