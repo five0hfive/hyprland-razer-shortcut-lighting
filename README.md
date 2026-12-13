@@ -27,7 +27,7 @@ if not config or config == "" then config = os.getenv("HOME") .. "/.config" end
 dofile(config .. "/hypr-razer-shortcuts/shortcut_lighting.lua")
 ```
 
-Hold Super or Super+Shift to check the overlay. Mouse binds, submaps and other modifier combinations are ignored. If another app controls the same LEDs, the two may conflict.
+Hold Super or Super+Shift to check the overlay. The overlay shows only binds assigned to Super or Super+Shift. It does not show mouse binds or binds from submaps, and Ctrl or Alt does not change the displayed layer. If another app controls the same LEDs, the two may conflict.
 
 ## Customize
 
